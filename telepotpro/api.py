@@ -2,6 +2,7 @@ import urllib3
 import json
 import re
 import os
+import time
 
 from . import exception, _isstring
 
@@ -10,12 +11,52 @@ urllib3.disable_warnings()
 
 
 _API_BASE_URL = 'https://api.telegram.org'
-_default_pool_params = dict(num_pools=3, maxsize=10, retries=3, timeout=10)
+# Idle connections can be dropped by the server or by any router along the way, sometimes without notice.
+# A request sent on one of those would hang until it times out, so only reuse recently active connections.
+_MAX_IDLE = 30
+
+
+class _RecentConnection(object):
+    _last_active = 0
+
+    def getresponse(self, *args, **kwargs):
+        response = super(_RecentConnection, self).getresponse(*args, **kwargs)
+        self._last_active = time.time()
+        return response
+
+    @property
+    def is_connected(self):
+        # urllib3 checks this before reusing a connection, and opens it again if it's False
+        return super(_RecentConnection, self).is_connected and time.time() - self._last_active < _MAX_IDLE
+
+
+class _HTTPConnection(_RecentConnection, urllib3.connection.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_RecentConnection, urllib3.connection.HTTPSConnection):
+    pass
+
+
+class _HTTPPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _HTTPConnection
+
+
+class _HTTPSPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _HTTPSConnection
+
+
+def _reuse_recent(manager):
+    manager.pool_classes_by_scheme = {'http': _HTTPPool, 'https': _HTTPSPool}
+    return manager
+
+
+_default_pool_params = dict(num_pools=3, maxsize=50, retries=3, timeout=30)
 _onetime_pool_params = dict(num_pools=1, maxsize=1, retries=3, timeout=30)
 
 
 _pools = {
-    'default': urllib3.PoolManager(**_default_pool_params)
+    'default': _reuse_recent(urllib3.PoolManager(**_default_pool_params))
 }
 
 _onetime_pool_spec = (urllib3.PoolManager, _onetime_pool_params)
@@ -30,14 +71,14 @@ def set_proxy(url, basic_auth=None):
     """
     global _pools, _onetime_pool_spec
     if not url:
-        _pools['default'] = urllib3.PoolManager(**_default_pool_params)
+        _pools['default'] = _reuse_recent(urllib3.PoolManager(**_default_pool_params))
         _onetime_pool_spec = (urllib3.PoolManager, _onetime_pool_params)
     elif basic_auth:
         h = urllib3.make_headers(proxy_basic_auth=':'.join(basic_auth))
-        _pools['default'] = urllib3.ProxyManager(url, proxy_headers=h, **_default_pool_params)
+        _pools['default'] = _reuse_recent(urllib3.ProxyManager(url, proxy_headers=h, **_default_pool_params))
         _onetime_pool_spec = (urllib3.ProxyManager, dict(proxy_url=url, proxy_headers=h, **_onetime_pool_params))
     else:
-        _pools['default'] = urllib3.ProxyManager(url, **_default_pool_params)
+        _pools['default'] = _reuse_recent(urllib3.ProxyManager(url, **_default_pool_params))
         _onetime_pool_spec = (urllib3.ProxyManager, dict(proxy_url=url, **_onetime_pool_params))
 
 def set_api_url(url):
@@ -62,9 +103,8 @@ def _methodurl(req, **user_kw):
 
 
 def _which_pool(req, **user_kw):
-    # token, method, params, files = req
-    # return None if files else 'default'
-    return None
+    token, method, params, files = req
+    return None if files else 'default'
 
 def _guess_filename(obj):
     name = getattr(obj, 'name', None)
